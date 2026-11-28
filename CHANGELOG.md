@@ -5,6 +5,13 @@ All notable changes to the SmartMiFanAsync library will be documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-11-27
+
+### Changed
+- **Breaking:** Shared types (`FanMask`, `CmdKind`, `EventInfo`, …) live in **FanCommon**. `EventInfo.error` is now `FanErr` (not `MiioErr`).
+- **Breaking:** Manager state is allocated from the FanCommon arena in `begin()` (no large static `.bss`). Call `end()` to release.
+- `SMARTMIFAN_MAX_FANS` aliases `FAN_MAX_SLOTS`. Xiaomi-only types (`MiioErr`, `FanModelType`, `SmartMiFanInfo`) remain here.
+
 ## [2.0.1] - 2026-11-15
 
 ### Added

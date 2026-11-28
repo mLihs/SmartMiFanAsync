@@ -2,17 +2,19 @@
 
 #include <Arduino.h>
 #include <WiFiUdp.h>
+#include <FanCommon.h>
 
-#define SMART_MI_FAN_ASYNC_VERSION "2.0.0"
-#define SMART_MI_FAN_ASYNC_VERSION_MAJOR 2
+#define SMART_MI_FAN_ASYNC_VERSION "3.0.0"
+#define SMART_MI_FAN_ASYNC_VERSION_MAJOR 3
 #define SMART_MI_FAN_ASYNC_VERSION_MINOR 0
 #define SMART_MI_FAN_ASYNC_VERSION_PATCH 0
 
+/** @deprecated Use FAN_MAX_SLOTS from FanCommon. */
 #ifndef SMARTMIFAN_MAX_FANS
-#define SMARTMIFAN_MAX_FANS 4
+#define SMARTMIFAN_MAX_FANS FAN_MAX_SLOTS
 #endif
-static_assert(SMARTMIFAN_MAX_FANS >= 1 && SMARTMIFAN_MAX_FANS <= 8,
-              "slot masks are uint8_t");
+static_assert(SMARTMIFAN_MAX_FANS == FAN_MAX_SLOTS,
+              "SMARTMIFAN_MAX_FANS must match FAN_MAX_SLOTS");
 
 #ifndef SMARTMIFAN_MAX_CANDIDATES
 #define SMARTMIFAN_MAX_CANDIDATES 16
@@ -69,15 +71,8 @@ static_assert(SMARTMIFAN_MAX_FANS >= 1 && SMARTMIFAN_MAX_FANS <= 8,
 #define FAN_LOGNET_F(...) do {} while (0)
 #endif
 
-typedef uint8_t FanMask;
-#define SMARTMIFAN_ALL_MASK \
-  ((FanMask)((1u << SMARTMIFAN_MAX_FANS) - 1u))
-
-enum class FanParticipationState : uint8_t {
-  ACTIVE,
-  INACTIVE,
-  ERROR
-};
+/** @deprecated Use FAN_ALL_MASK. */
+#define SMARTMIFAN_ALL_MASK FAN_ALL_MASK
 
 enum class FanModelType : uint8_t {
   UNKNOWN = 0,
@@ -93,24 +88,6 @@ enum class FanModelType : uint8_t {
   XIAOMI_FAN_P85
 };
 
-enum class Scope : uint8_t {
-  ALL,
-  PARTICIPATING
-};
-
-enum class CmdResult : uint8_t {
-  STARTED,
-  QUEUED,
-  REJECTED
-};
-
-enum class CmdKind : uint8_t {
-  NONE,
-  POWER,
-  SPEED,
-  HANDSHAKE
-};
-
 enum class MiioErr : uint8_t {
   OK,
   TIMEOUT,
@@ -120,10 +97,17 @@ enum class MiioErr : uint8_t {
   INVALID_RESPONSE
 };
 
-struct CmdAccept {
-  CmdResult result;
-  uint8_t seq;
-};
+inline FanErr miioToFanErr(MiioErr e) {
+  switch (e) {
+    case MiioErr::OK: return FanErr::OK;
+    case MiioErr::TIMEOUT: return FanErr::TIMEOUT;
+    case MiioErr::WRONG_SOURCE_IP:
+    case MiioErr::WRONG_DEVICE:
+    case MiioErr::DECRYPT_FAIL:
+    case MiioErr::INVALID_RESPONSE:
+    default: return FanErr::PROTOCOL;
+  }
+}
 
 struct SmartMiFanInfo {
   IPAddress ip;
@@ -140,33 +124,7 @@ struct SmartMiFanInfo {
   FanParticipationState participation;
 };
 
-enum class EventType : uint8_t {
-  FAN_READY,
-  FAN_ERROR,
-  FAN_DEVICE_ERROR,
-  FAN_INFO,
-  CMD_DONE,
-  GROUP_DONE,
-  CONNECT_DONE,
-  DISCOVERY_DONE,
-  CANCELLED
-};
-
-struct EventInfo {
-  EventType type;
-  int8_t fanIndex;
-  MiioErr error;
-  CmdKind kind;
-  uint8_t seq;
-  FanMask okMask;
-  FanMask failMask;
-  bool ok;
-  bool allOk;
-  bool anyOk;
-  bool restarted;
-};
-
-typedef void (*EventCallback)(const EventInfo&);
+typedef FanEventCallback EventCallback;
 
 namespace SmartMiFan {
 

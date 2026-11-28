@@ -1,6 +1,33 @@
 namespace SmartMiFanInternal {
 
-static Manager g;
+static Manager* g = nullptr;
+static_assert(sizeof(Manager) <= FAN_COMMON_ARENA_BYTES,
+              "Manager exceeds FanCommon arena; raise FAN_COMMON_ARENA_BYTES");
+
+
+static bool managerAlive() {
+  return g != nullptr;
+}
+
+static bool ensureManager() {
+  if (g) return true;
+  if (!FanCommon::arenaClaim(sizeof(Manager))) {
+    FAN_LOGE_F("FanCommon arena claim failed need=%u cap=%u",
+               (unsigned)sizeof(Manager), (unsigned)FanCommon::arenaCapacity());
+    return false;
+  }
+  void* mem = FanCommon::arenaPtr();
+  if (!mem) return false;
+  g = new (mem) Manager();
+  return true;
+}
+
+static void destroyManager() {
+  if (!g) return;
+  g->~Manager();
+  g = nullptr;
+  FanCommon::arenaRelease();
+}
 
 static void enqueueEvent(const EventInfo& ev);
 static void finishCommand(uint8_t i, CmdKind kind, bool ok);
@@ -20,8 +47,8 @@ static bool transportBegin();
 static void transportEnd();
 
 #if defined(ARDUINO_ARCH_ESP32)
-static void enterInfo() { portENTER_CRITICAL(&g.infoMux); }
-static void exitInfo() { portEXIT_CRITICAL(&g.infoMux); }
+static void enterInfo() { portENTER_CRITICAL(&g->infoMux); }
+static void exitInfo() { portEXIT_CRITICAL(&g->infoMux); }
 #else
 static void enterInfo() {}
 static void exitInfo() {}
@@ -29,7 +56,7 @@ static void exitInfo() {}
 
 static void warnWrongTask(const char* api) {
 #if defined(ARDUINO_ARCH_ESP32) && defined(FAN_DEBUG_GEN)
-  if (g.updateTask && xTaskGetCurrentTaskHandle() != g.updateTask) {
+  if (g->updateTask && xTaskGetCurrentTaskHandle() != g->updateTask) {
     FAN_LOGW_F("mutating %s from other task", api);
   }
 #else
@@ -38,21 +65,21 @@ static void warnWrongTask(const char* api) {
 }
 
 static bool bound() {
-  return g.transport.bound && g.transport.udp;
+  return g->transport.bound && g->transport.udp;
 }
 
 static bool connectingNow() {
-  return g.connectPhase == ConnectPhase::FAST_CONNECT ||
-         g.connectPhase == ConnectPhase::DISCOVERY;
+  return g->connectPhase == ConnectPhase::FAST_CONNECT ||
+         g->connectPhase == ConnectPhase::DISCOVERY;
 }
 
 static bool anyCommandPending() {
-  if (g.power.active || g.power.hasNext) return true;
-  if (g.speed.active || g.speed.hasNext) return true;
-  if (g.handshakeGroup.active || g.handshakeGroup.hasNext) return true;
+  if (g->power.active || g->power.hasNext) return true;
+  if (g->speed.active || g->speed.hasNext) return true;
+  if (g->handshakeGroup.active || g->handshakeGroup.hasNext) return true;
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    const MiioSession& s = g.fans[i].s;
+    if (!(g->usedMask & bitOf(i))) continue;
+    const MiioSession& s = g->fans[i].s;
     if (s.reqKind != ReqKind::NONE) return true;
     for (uint8_t k = 0; k < 3; ++k) {
       if (s.deferred[k].kind != CmdKind::NONE) return true;
@@ -62,13 +89,13 @@ static bool anyCommandPending() {
 }
 
 static bool kindPending(CmdKind kind) {
-  const GroupSlot* gs = (kind == CmdKind::POWER) ? &g.power :
-                        (kind == CmdKind::SPEED) ? &g.speed :
-                        (kind == CmdKind::HANDSHAKE) ? &g.handshakeGroup : nullptr;
+  const GroupSlot* gs = (kind == CmdKind::POWER) ? &g->power :
+                        (kind == CmdKind::SPEED) ? &g->speed :
+                        (kind == CmdKind::HANDSHAKE) ? &g->handshakeGroup : nullptr;
   if (gs && (gs->active || gs->hasNext)) return true;
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    const MiioSession& s = g.fans[i].s;
+    if (!(g->usedMask & bitOf(i))) continue;
+    const MiioSession& s = g->fans[i].s;
     if (s.reqCmd == kind) return true;
     if (kind != CmdKind::NONE && s.deferred[idx(kind)].kind == kind) return true;
   }
@@ -85,25 +112,25 @@ static void discardUdp(WiFiUDP* udp) {
 }
 
 static bool transportBegin() {
-  if (!g.transport.udp) return false;
-  if (g.transport.bound) return true;
-  if (g.transport.udp->begin(0) == 0) return false;
-  g.transport.bound = true;
+  if (!g->transport.udp) return false;
+  if (g->transport.bound) return true;
+  if (g->transport.udp->begin(0) == 0) return false;
+  g->transport.bound = true;
   return true;
 }
 
 static void transportEnd() {
-  if (g.transport.udp && g.transport.bound) {
-    g.transport.udp->stop();
+  if (g->transport.udp && g->transport.bound) {
+    g->transport.udp->stop();
   }
-  g.transport.bound = false;
+  g->transport.bound = false;
 }
 
 static bool sendRaw(const IPAddress& ip, const uint8_t* data, size_t len) {
   if (!bound()) return false;
-  if (!g.transport.udp->beginPacket(ip, kMiioPort)) return false;
-  const size_t wrote = g.transport.udp->write(data, len);
-  if (!g.transport.udp->endPacket()) return false;
+  if (!g->transport.udp->beginPacket(ip, kMiioPort)) return false;
+  const size_t wrote = g->transport.udp->write(data, len);
+  if (!g->transport.udp->endPacket()) return false;
   return wrote == len;
 }
 
@@ -120,8 +147,8 @@ static bool sendHelloPacket(const IPAddress& ip) {
 static int slotByIp(const IPAddress& ip) {
   if (ip == IPAddress(0, 0, 0, 0)) return -1;
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    if (g.fans[i].s.ip == ip) return static_cast<int>(i);
+    if (!(g->usedMask & bitOf(i))) continue;
+    if (g->fans[i].s.ip == ip) return static_cast<int>(i);
   }
   return -1;
 }
@@ -129,18 +156,18 @@ static int slotByIp(const IPAddress& ip) {
 static bool ipOwnedByOther(uint8_t self, const IPAddress& ip) {
   if (ip == IPAddress(0, 0, 0, 0)) return false;
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (i == self || !(g.usedMask & bitOf(i))) continue;
-    if (g.fans[i].s.ip == ip) return true;
+    if (i == self || !(g->usedMask & bitOf(i))) continue;
+    if (g->fans[i].s.ip == ip) return true;
   }
   return false;
 }
 
 static void setState(uint8_t i, SessionState st, MiioErr err) {
   enterInfo();
-  g.fans[i].s.state = st;
-  g.fans[i].s.lastError = err;
+  g->fans[i].s.state = st;
+  g->fans[i].s.lastError = err;
   if (st == SessionState::READY || st == SessionState::BUSY) {
-    g.fans[i].s.lastError = MiioErr::OK;
+    g->fans[i].s.lastError = MiioErr::OK;
   }
   exitInfo();
 }
@@ -164,9 +191,9 @@ static void clearAllDeferred(MiioSession& s) {
 }
 
 static GroupSlot& groupFor(CmdKind kind) {
-  if (kind == CmdKind::POWER) return g.power;
-  if (kind == CmdKind::SPEED) return g.speed;
-  return g.handshakeGroup;
+  if (kind == CmdKind::POWER) return g->power;
+  if (kind == CmdKind::SPEED) return g->speed;
+  return g->handshakeGroup;
 }
 
 static bool isDroppable(EventType t) {
@@ -174,36 +201,36 @@ static bool isDroppable(EventType t) {
 }
 
 static void enqueueEvent(const EventInfo& ev) {
-  if (g.eventCount >= kEventDepth) {
+  if (g->eventCount >= kEventDepth) {
     int dropAt = -1;
-    for (uint8_t i = 0; i < g.eventCount; ++i) {
-      if (isDroppable(g.eventQueue[i].type)) {
+    for (uint8_t i = 0; i < g->eventCount; ++i) {
+      if (isDroppable(g->eventQueue[i].type)) {
         dropAt = i;
         break;
       }
     }
     if (dropAt < 0) {
       if (isDroppable(ev.type)) {
-        g.eventsDropped++;
+        g->eventsDropped++;
         return;
       }
       dropAt = 0;
     }
-    if (dropAt >= 0 && dropAt + 1 < g.eventCount) {
-      memmove(&g.eventQueue[dropAt], &g.eventQueue[dropAt + 1],
-              sizeof(EventInfo) * (g.eventCount - dropAt - 1));
+    if (dropAt >= 0 && dropAt + 1 < g->eventCount) {
+      memmove(&g->eventQueue[dropAt], &g->eventQueue[dropAt + 1],
+              sizeof(EventInfo) * (g->eventCount - dropAt - 1));
     }
-    if (g.eventCount > 0) g.eventCount--;
-    g.eventsDropped++;
+    if (g->eventCount > 0) g->eventCount--;
+    g->eventsDropped++;
   }
-  g.eventQueue[g.eventCount++] = ev;
+  g->eventQueue[g->eventCount++] = ev;
 }
 
 static EventInfo baseEvent(EventType type, int8_t fan = -1) {
   EventInfo ev{};
   ev.type = type;
   ev.fanIndex = fan;
-  ev.error = MiioErr::OK;
+  ev.error = FanErr::OK;
   ev.kind = CmdKind::NONE;
   ev.seq = 0;
   ev.okMask = 0;
@@ -223,7 +250,7 @@ static void eventReady(uint8_t i) {
 
 static void eventError(uint8_t i, MiioErr err) {
   EventInfo ev = baseEvent(EventType::FAN_ERROR, static_cast<int8_t>(i));
-  ev.error = err;
+  ev.error = miioToFanErr(err);
   enqueueEvent(ev);
 }
 
@@ -237,7 +264,7 @@ static void eventDeviceError(uint8_t i) {
 
 static void finishCommand(uint8_t i, CmdKind kind, bool ok) {
   if (kind == CmdKind::NONE) return;
-  DeferredCmd& d = g.fans[i].s.deferred[idx(kind)];
+  DeferredCmd& d = g->fans[i].s.deferred[idx(kind)];
   if (d.kind == CmdKind::NONE) return;
   if (d.isGroup) {
     GroupSlot& gs = groupFor(kind);
@@ -250,29 +277,29 @@ static void finishCommand(uint8_t i, CmdKind kind, bool ok) {
     ev.ok = ok;
     enqueueEvent(ev);
   }
-  clearDeferred(g.fans[i].s, kind);
+  clearDeferred(g->fans[i].s, kind);
 }
 
 static void copyInfoStrings(uint8_t i, const char* model, const char* fw, const char* hw) {
   enterInfo();
   if (model) {
-    strncpy(g.fans[i].model, model, sizeof(g.fans[i].model) - 1);
-    g.fans[i].model[sizeof(g.fans[i].model) - 1] = '\0';
-    g.fans[i].s.modelType = modelStringToType(g.fans[i].model);
+    strncpy(g->fans[i].model, model, sizeof(g->fans[i].model) - 1);
+    g->fans[i].model[sizeof(g->fans[i].model) - 1] = '\0';
+    g->fans[i].s.modelType = modelStringToType(g->fans[i].model);
   }
   if (fw) {
-    strncpy(g.fans[i].fw_ver, fw, sizeof(g.fans[i].fw_ver) - 1);
-    g.fans[i].fw_ver[sizeof(g.fans[i].fw_ver) - 1] = '\0';
+    strncpy(g->fans[i].fw_ver, fw, sizeof(g->fans[i].fw_ver) - 1);
+    g->fans[i].fw_ver[sizeof(g->fans[i].fw_ver) - 1] = '\0';
   }
   if (hw) {
-    strncpy(g.fans[i].hw_ver, hw, sizeof(g.fans[i].hw_ver) - 1);
-    g.fans[i].hw_ver[sizeof(g.fans[i].hw_ver) - 1] = '\0';
+    strncpy(g->fans[i].hw_ver, hw, sizeof(g->fans[i].hw_ver) - 1);
+    g->fans[i].hw_ver[sizeof(g->fans[i].hw_ver) - 1] = '\0';
   }
   exitInfo();
 }
 
 static bool sendHello(uint8_t i, CmdKind cmd) {
-  MiioSession& s = g.fans[i].s;
+  MiioSession& s = g->fans[i].s;
   if (!sendHelloPacket(s.ip)) return false;
   s.reqKind = ReqKind::HELLO;
   s.reqCmd = cmd;
@@ -285,7 +312,7 @@ static bool sendHello(uint8_t i, CmdKind cmd) {
 }
 
 static bool sendEncryptedJson(uint8_t i, const char* json, uint32_t id, ReqKind kind, CmdKind cmd) {
-  MiioSession& s = g.fans[i].s;
+  MiioSession& s = g->fans[i].s;
   uint8_t cipher[256];
   const size_t clen = MiioCodec::encrypt(s.key, s.iv,
                                          reinterpret_cast<const uint8_t*>(json),
@@ -294,10 +321,10 @@ static bool sendEncryptedJson(uint8_t i, const char* json, uint32_t id, ReqKind 
   const uint16_t total = static_cast<uint16_t>(32 + clen);
   if (total > kTxBuffer) return false;
   s.deviceTs += 1;
-  MiioCodec::buildHeader(g.transport.tx, total, s.deviceId, s.deviceTs);
-  MiioCodec::writeChecksum(g.transport.tx, s.token, cipher, clen);
-  memcpy(g.transport.tx + 32, cipher, clen);
-  if (!sendRaw(s.ip, g.transport.tx, total)) return false;
+  MiioCodec::buildHeader(g->transport.tx, total, s.deviceId, s.deviceTs);
+  MiioCodec::writeChecksum(g->transport.tx, s.token, cipher, clen);
+  memcpy(g->transport.tx + 32, cipher, clen);
+  if (!sendRaw(s.ip, g->transport.tx, total)) return false;
   s.reqKind = kind;
   s.reqCmd = cmd;
   s.reqId = id;
@@ -307,8 +334,8 @@ static bool sendEncryptedJson(uint8_t i, const char* json, uint32_t id, ReqKind 
 }
 
 static bool sendInfo(uint8_t i) {
-  MiioSession& s = g.fans[i].s;
-  const uint32_t id = g.transport.nextMsgId++;
+  MiioSession& s = g->fans[i].s;
+  const uint32_t id = g->transport.nextMsgId++;
   char json[48];
   snprintf(json, sizeof(json), "{\"id\":%u,\"method\":\"miIO.info\"}", static_cast<unsigned>(id));
   if (!sendEncryptedJson(i, json, id, ReqKind::INFO, CmdKind::NONE)) return false;
@@ -317,8 +344,8 @@ static bool sendInfo(uint8_t i) {
 }
 
 static bool sendSetProperty(uint8_t i, CmdKind kind, uint8_t value) {
-  MiioSession& s = g.fans[i].s;
-  const uint32_t id = g.transport.nextMsgId++;
+  MiioSession& s = g->fans[i].s;
+  const uint32_t id = g->transport.nextMsgId++;
   char json[128];
   if (kind == CmdKind::POWER) {
     snprintf(json, sizeof(json),
@@ -351,13 +378,13 @@ static bool sendSetProperty(uint8_t i, CmdKind kind, uint8_t value) {
 }
 
 static bool ttlExpired(const MiioSession& s, uint32_t now) {
-  if (g.handshakeTtlMs == 0) return true;
+  if (g->handshakeTtlMs == 0) return true;
   if (s.lastHandshakeMs == 0) return true;
-  return elapsedAtLeast(now, s.lastHandshakeMs, g.handshakeTtlMs);
+  return elapsedAtLeast(now, s.lastHandshakeMs, g->handshakeTtlMs);
 }
 
 static void handleHelloReply(uint8_t i, const uint8_t* rx) {
-  MiioSession& s = g.fans[i].s;
+  MiioSession& s = g->fans[i].s;
   const CmdKind cmd = s.reqCmd;
   if (deviceKnown(s.deviceId) && memcmp(rx + 8, s.deviceId, 4) != 0) {
     setState(i, SessionState::ERROR, MiioErr::WRONG_DEVICE);
@@ -376,27 +403,27 @@ static void handleHelloReply(uint8_t i, const uint8_t* rx) {
 }
 
 static void addCandidate(const IPAddress& ip, const uint8_t* rx) {
-  for (uint8_t c = 0; c < g.discovery.candidateCount; ++c) {
-    if (g.discovery.candidates[c].ip == ip) {
-      memcpy(g.discovery.candidates[c].deviceId, rx + 8, 4);
-      g.discovery.candidates[c].ts = MiioCodec::fromBe32(rx + 12);
+  for (uint8_t c = 0; c < g->discovery.candidateCount; ++c) {
+    if (g->discovery.candidates[c].ip == ip) {
+      memcpy(g->discovery.candidates[c].deviceId, rx + 8, 4);
+      g->discovery.candidates[c].ts = MiioCodec::fromBe32(rx + 12);
       return;
     }
   }
-  if (g.discovery.candidateCount >= kMaxCandidates) return;
-  DiscoveryCandidate& c = g.discovery.candidates[g.discovery.candidateCount++];
+  if (g->discovery.candidateCount >= kMaxCandidates) return;
+  DiscoveryCandidate& c = g->discovery.candidates[g->discovery.candidateCount++];
   c = DiscoveryCandidate{};
   c.ip = ip;
   memcpy(c.deviceId, rx + 8, 4);
   c.ts = MiioCodec::fromBe32(rx + 12);
-  const uint32_t total = (g.discovery.durationMs * 3U > g.discovery.durationMs + g.discovery.candidateCount * 1500U)
-                             ? g.discovery.durationMs * 3U
-                             : g.discovery.durationMs + g.discovery.candidateCount * 1500U;
-  g.discovery.deadlineMs = g.discovery.startMs + total;
+  const uint32_t total = (g->discovery.durationMs * 3U > g->discovery.durationMs + g->discovery.candidateCount * 1500U)
+                             ? g->discovery.durationMs * 3U
+                             : g->discovery.durationMs + g->discovery.candidateCount * 1500U;
+  g->discovery.deadlineMs = g->discovery.startMs + total;
 }
 
 static void handleEncrypted(uint8_t i, uint8_t* rx, size_t len) {
-  MiioSession& s = g.fans[i].s;
+  MiioSession& s = g->fans[i].s;
   uint32_t ts = 0;
   if (!MiioCodec::parseHeader(rx, len, ts)) return;
   size_t plainLen = 0;
@@ -463,13 +490,13 @@ static void handleEncrypted(uint8_t i, uint8_t* rx, size_t len) {
         s.lastHandshakeMs = millis();
         probeSucceeded(i);
       } else {
-        g.discovery.candidates[s.probingCandidate].done = true;
+        g->discovery.candidates[s.probingCandidate].done = true;
         probeFailed(i);
       }
       return;
     }
     copyInfoStrings(i, model, fw, hw);
-    if (g.connectPhase == ConnectPhase::FAST_CONNECT && !isSupportedModel(model)) {
+    if (g->connectPhase == ConnectPhase::FAST_CONNECT && !isSupportedModel(model)) {
       setState(i, SessionState::ERROR, MiioErr::INVALID_RESPONSE);
       clearRequest(s);
       return;
@@ -486,45 +513,45 @@ static void handleEncrypted(uint8_t i, uint8_t* rx, size_t len) {
 static void pollTransport() {
   if (!bound()) return;
   for (uint8_t n = 0; n < 16; ++n) {
-    const int len = g.transport.udp->parsePacket();
+    const int len = g->transport.udp->parsePacket();
     if (len <= 0) break;
     if (len > static_cast<int>(kRxBuffer)) {
-      discardUdp(g.transport.udp);
+      discardUdp(g->transport.udp);
       continue;
     }
-    const int got = g.transport.udp->read(g.transport.rx, len);
-    discardUdp(g.transport.udp);
+    const int got = g->transport.udp->read(g->transport.rx, len);
+    discardUdp(g->transport.udp);
     if (got != len) continue;
-    const IPAddress sender = g.transport.udp->remoteIP();
+    const IPAddress sender = g->transport.udp->remoteIP();
     const int slot = slotByIp(sender);
 
     if (len == 32) {
-      if (!MiioCodec::isHelloReply(g.transport.rx, static_cast<size_t>(len))) continue;
-      if (slot >= 0 && g.fans[slot].s.reqKind == ReqKind::HELLO) {
-        handleHelloReply(static_cast<uint8_t>(slot), g.transport.rx);
+      if (!MiioCodec::isHelloReply(g->transport.rx, static_cast<size_t>(len))) continue;
+      if (slot >= 0 && g->fans[slot].s.reqKind == ReqKind::HELLO) {
+        handleHelloReply(static_cast<uint8_t>(slot), g->transport.rx);
         continue;
       }
-      if (g.discovery.collecting) {
+      if (g->discovery.collecting) {
         const bool accept = (slot < 0) ||
-                            ((g.fans[slot].s.state == SessionState::UNKNOWN ||
-                              g.fans[slot].s.state == SessionState::ERROR) &&
-                             g.fans[slot].s.probingCandidate < 0);
-        if (accept) addCandidate(sender, g.transport.rx);
+                            ((g->fans[slot].s.state == SessionState::UNKNOWN ||
+                              g->fans[slot].s.state == SessionState::ERROR) &&
+                             g->fans[slot].s.probingCandidate < 0);
+        if (accept) addCandidate(sender, g->transport.rx);
       }
       continue;
     }
 
     if (len < 32 || slot < 0) continue;
-    const ReqKind rk = g.fans[slot].s.reqKind;
+    const ReqKind rk = g->fans[slot].s.reqKind;
     if (rk != ReqKind::INFO && rk != ReqKind::SET_PROPERTY) continue;
-    handleEncrypted(static_cast<uint8_t>(slot), g.transport.rx, static_cast<size_t>(len));
+    handleEncrypted(static_cast<uint8_t>(slot), g->transport.rx, static_cast<size_t>(len));
   }
 }
 
 static void handleTimeouts(uint32_t now) {
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    MiioSession& s = g.fans[i].s;
+    if (!(g->usedMask & bitOf(i))) continue;
+    MiioSession& s = g->fans[i].s;
     if (s.reqKind == ReqKind::NONE) continue;
     if (!elapsedAtLeast(now, s.reqSentMs, s.reqTimeoutMs)) continue;
 
@@ -562,8 +589,8 @@ static void advanceDeferred() {
   const uint32_t now = millis();
   uint8_t sent = 0;
   for (uint8_t i = 0; i < kMaxFans && sent < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    MiioSession& s = g.fans[i].s;
+    if (!(g->usedMask & bitOf(i))) continue;
+    MiioSession& s = g->fans[i].s;
     if (s.probingCandidate >= 0 || s.reqKind != ReqKind::NONE) continue;
     DeferredCmd* pick = nullptr;
     for (uint8_t k = 0; k < 3; ++k) {
@@ -589,23 +616,23 @@ static void advanceDeferred() {
 }
 
 static uint8_t allocSeq() {
-  uint8_t s = g.nextGroupSeq;
+  uint8_t s = g->nextGroupSeq;
   if (s == 0) s = 1;
-  g.nextGroupSeq = static_cast<uint8_t>(s + 1);
-  if (g.nextGroupSeq == 0) g.nextGroupSeq = 1;
+  g->nextGroupSeq = static_cast<uint8_t>(s + 1);
+  if (g->nextGroupSeq == 0) g->nextGroupSeq = 1;
   return s;
 }
 
 static FanMask scopeMask(CmdKind kind, Scope scope) {
   FanMask mask = 0;
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    if (g.fans[i].s.probingCandidate >= 0) continue;
+    if (!(g->usedMask & bitOf(i))) continue;
+    if (g->fans[i].s.probingCandidate >= 0) continue;
     if (scope == Scope::ALL) {
       mask = static_cast<FanMask>(mask | bitOf(i));
       continue;
     }
-    const MiioSession& s = g.fans[i].s;
+    const MiioSession& s = g->fans[i].s;
     const bool ready = deriveReady(s);
     bool inc = false;
     if (kind == CmdKind::HANDSHAKE) {
@@ -620,8 +647,8 @@ static FanMask scopeMask(CmdKind kind, Scope scope) {
 
 static CmdAccept startGroupWithSeq(GroupSlot& gs, CmdKind kind, uint8_t value, Scope scope, uint8_t seq) {
   const uint32_t now = millis();
-  if (kind == CmdKind::POWER) g.lastPowerCmdMs = now;
-  if (kind == CmdKind::SPEED) g.lastSpeedCmdMs = now;
+  if (kind == CmdKind::POWER) g->lastPowerCmdMs = now;
+  if (kind == CmdKind::SPEED) g->lastSpeedCmdMs = now;
   gs.active = true;
   gs.kind = kind;
   gs.value = value;
@@ -635,7 +662,7 @@ static CmdAccept startGroupWithSeq(GroupSlot& gs, CmdKind kind, uint8_t value, S
   const FanMask mask = scopeMask(kind, scope);
   for (uint8_t i = 0; i < kMaxFans; ++i) {
     if (!(mask & bitOf(i))) continue;
-    MiioSession& s = g.fans[i].s;
+    MiioSession& s = g->fans[i].s;
     if (s.reqCmd == kind) {
       gs.failMask = static_cast<FanMask>(gs.failMask | bitOf(i));
       continue;
@@ -669,7 +696,7 @@ static void emitGroupDone(GroupSlot& gs, bool allOk, bool anyOk) {
 
 static void advanceOneGroup(GroupSlot& gs, uint32_t now, uint32_t cooldown) {
   if (!gs.active) {
-    if (gs.hasNext && (cooldown == 0 || elapsedAtLeast(now, (gs.kind == CmdKind::POWER) ? g.lastPowerCmdMs : g.lastSpeedCmdMs, cooldown))) {
+    if (gs.hasNext && (cooldown == 0 || elapsedAtLeast(now, (gs.kind == CmdKind::POWER) ? g->lastPowerCmdMs : g->lastSpeedCmdMs, cooldown))) {
       startGroupWithSeq(gs, gs.kind, gs.nextValue, gs.nextScope, gs.nextSeq);
     }
     return;
@@ -679,7 +706,7 @@ static void advanceOneGroup(GroupSlot& gs, uint32_t now, uint32_t cooldown) {
     for (uint8_t i = 0; i < kMaxFans; ++i) {
       if (!(gs.pendingMask & bitOf(i))) continue;
       gs.failMask = static_cast<FanMask>(gs.failMask | bitOf(i));
-      MiioSession& s = g.fans[i].s;
+      MiioSession& s = g->fans[i].s;
       if (s.reqCmd == gs.kind) {
         clearRequest(s);
         if (s.state == SessionState::BUSY || s.state == SessionState::HANDSHAKING) {
@@ -699,20 +726,20 @@ static void advanceOneGroup(GroupSlot& gs, uint32_t now, uint32_t cooldown) {
 
 static void advanceGroups() {
   const uint32_t now = millis();
-  advanceOneGroup(g.power, now, SMARTMIFAN_POWER_COOLDOWN_MS);
-  advanceOneGroup(g.speed, now, SMARTMIFAN_SPEED_COOLDOWN_MS);
-  advanceOneGroup(g.handshakeGroup, now, 0);
+  advanceOneGroup(g->power, now, SMARTMIFAN_POWER_COOLDOWN_MS);
+  advanceOneGroup(g->speed, now, SMARTMIFAN_SPEED_COOLDOWN_MS);
+  advanceOneGroup(g->handshakeGroup, now, 0);
 }
 
 static int candidateInUse(uint8_t c) {
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (g.fans[i].s.probingCandidate == static_cast<int8_t>(c)) return static_cast<int>(i);
+    if (g->fans[i].s.probingCandidate == static_cast<int8_t>(c)) return static_cast<int>(i);
   }
   return -1;
 }
 
 static void probeFailed(uint8_t i) {
-  MiioSession& s = g.fans[i].s;
+  MiioSession& s = g->fans[i].s;
   s.ip = s.ipBeforeProbe;
   s.probingCandidate = -1;
   clearRequest(s);
@@ -721,25 +748,25 @@ static void probeFailed(uint8_t i) {
 }
 
 static void probeSucceeded(uint8_t i) {
-  MiioSession& s = g.fans[i].s;
+  MiioSession& s = g->fans[i].s;
   if (s.probingCandidate >= 0) {
-    g.discovery.candidates[s.probingCandidate].done = true;
+    g->discovery.candidates[s.probingCandidate].done = true;
   }
   s.probingCandidate = -1;
   setState(i, SessionState::READY, MiioErr::OK);
   clearRequest(s);
   eventReady(i);
   eventInfo(i);
-  g.discovery.slotMask = static_cast<FanMask>(g.discovery.slotMask & ~bitOf(i));
+  g->discovery.slotMask = static_cast<FanMask>(g->discovery.slotMask & ~bitOf(i));
 }
 
 static void abortDiscovery(bool restarted) {
-  const FanMask abortMask = g.discovery.slotMask;
+  const FanMask abortMask = g->discovery.slotMask;
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (g.fans[i].s.probingCandidate >= 0) probeFailed(i);
+    if (g->fans[i].s.probingCandidate >= 0) probeFailed(i);
   }
-  g.discovery.active = false;
-  g.discovery.collecting = false;
+  g->discovery.active = false;
+  g->discovery.collecting = false;
   EventInfo ev = baseEvent(EventType::DISCOVERY_DONE);
   ev.okMask = 0;
   ev.failMask = abortMask;
@@ -751,12 +778,12 @@ static void abortDiscovery(bool restarted) {
 
 static void finishDiscovery() {
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (g.fans[i].s.probingCandidate >= 0) probeFailed(i);
+    if (g->fans[i].s.probingCandidate >= 0) probeFailed(i);
   }
-  const FanMask failMask = g.discovery.slotMask;
-  const FanMask okMask = static_cast<FanMask>(g.discovery.startMask & ~failMask);
-  g.discovery.active = false;
-  g.discovery.collecting = false;
+  const FanMask failMask = g->discovery.slotMask;
+  const FanMask okMask = static_cast<FanMask>(g->discovery.startMask & ~failMask);
+  g->discovery.active = false;
+  g->discovery.collecting = false;
   EventInfo ev = baseEvent(EventType::DISCOVERY_DONE);
   ev.okMask = okMask;
   ev.failMask = failMask;
@@ -767,13 +794,13 @@ static void finishDiscovery() {
 }
 
 static bool startDiscover(FanMask slotMask, uint32_t durationMs) {
-  if (g.connectPhase == ConnectPhase::FAST_CONNECT) return false;
-  slotMask = static_cast<FanMask>(slotMask & g.usedMask);
+  if (g->connectPhase == ConnectPhase::FAST_CONNECT) return false;
+  slotMask = static_cast<FanMask>(slotMask & g->usedMask);
   if (slotMask == 0) return false;
-  if (g.discovery.active) abortDiscovery(true);
+  if (g->discovery.active) abortDiscovery(true);
   for (uint8_t i = 0; i < kMaxFans; ++i) {
     if (!(slotMask & bitOf(i))) continue;
-    MiioSession& s = g.fans[i].s;
+    MiioSession& s = g->fans[i].s;
     if (s.reqCmd != CmdKind::NONE) finishCommand(i, s.reqCmd, false);
     for (uint8_t k = 0; k < 3; ++k) {
       if (s.deferred[k].kind != CmdKind::NONE) finishCommand(i, s.deferred[k].kind, false);
@@ -783,39 +810,39 @@ static bool startDiscover(FanMask slotMask, uint32_t durationMs) {
     const SessionState next = (s.state == SessionState::ERROR) ? SessionState::ERROR : SessionState::UNKNOWN;
     setState(i, next, s.lastError);
   }
-  g.discovery.active = true;
-  g.discovery.collecting = true;
-  g.discovery.slotMask = slotMask;
-  g.discovery.startMask = slotMask;
-  g.discovery.startMs = millis();
-  g.discovery.durationMs = durationMs ? durationMs : 3000;
-  const uint32_t total = (g.discovery.durationMs * 3U > g.discovery.durationMs)
-                             ? g.discovery.durationMs * 3U
-                             : g.discovery.durationMs;
-  g.discovery.deadlineMs = g.discovery.startMs + total;
+  g->discovery.active = true;
+  g->discovery.collecting = true;
+  g->discovery.slotMask = slotMask;
+  g->discovery.startMask = slotMask;
+  g->discovery.startMs = millis();
+  g->discovery.durationMs = durationMs ? durationMs : 3000;
+  const uint32_t total = (g->discovery.durationMs * 3U > g->discovery.durationMs)
+                             ? g->discovery.durationMs * 3U
+                             : g->discovery.durationMs;
+  g->discovery.deadlineMs = g->discovery.startMs + total;
   sendHelloPacket(IPAddress(255, 255, 255, 255));
-  g.discovery.lastHelloMs = g.discovery.startMs;
+  g->discovery.lastHelloMs = g->discovery.startMs;
   return true;
 }
 
 static void advanceDiscovery() {
-  if (!g.discovery.active) return;
+  if (!g->discovery.active) return;
   const uint32_t now = millis();
-  g.discovery.collecting = !elapsedAtLeast(now, g.discovery.startMs, g.discovery.durationMs);
-  if (g.discovery.collecting) {
-    if (elapsedAtLeast(now, g.discovery.lastHelloMs, kHelloIntervalMs)) {
+  g->discovery.collecting = !elapsedAtLeast(now, g->discovery.startMs, g->discovery.durationMs);
+  if (g->discovery.collecting) {
+    if (elapsedAtLeast(now, g->discovery.lastHelloMs, kHelloIntervalMs)) {
       sendHelloPacket(IPAddress(255, 255, 255, 255));
-      g.discovery.lastHelloMs = now;
+      g->discovery.lastHelloMs = now;
     }
   }
-  if (!g.discovery.collecting) {
+  if (!g->discovery.collecting) {
     for (uint8_t i = 0; i < kMaxFans; ++i) {
-      if (!(g.discovery.slotMask & bitOf(i))) continue;
-      MiioSession& s = g.fans[i].s;
+      if (!(g->discovery.slotMask & bitOf(i))) continue;
+      MiioSession& s = g->fans[i].s;
       if (s.probingCandidate >= 0 || s.reqKind != ReqKind::NONE) continue;
       int pick = -1;
-      for (uint8_t c = 0; c < g.discovery.candidateCount; ++c) {
-        DiscoveryCandidate& cand = g.discovery.candidates[c];
+      for (uint8_t c = 0; c < g->discovery.candidateCount; ++c) {
+        DiscoveryCandidate& cand = g->discovery.candidates[c];
         if (cand.done || (cand.triedMask & bitOf(i))) continue;
         if (candidateInUse(c) >= 0) continue;
         if (ipOwnedByOther(i, cand.ip)) continue;
@@ -823,7 +850,7 @@ static void advanceDiscovery() {
         break;
       }
       if (pick < 0) continue;
-      DiscoveryCandidate& cand = g.discovery.candidates[pick];
+      DiscoveryCandidate& cand = g->discovery.candidates[pick];
       s.ipBeforeProbe = s.ip;
       s.errorBeforeProbe = s.lastError;
       s.ip = cand.ip;
@@ -835,23 +862,23 @@ static void advanceDiscovery() {
     }
   }
 
-  bool allTried = g.discovery.candidateCount > 0;
-  for (uint8_t c = 0; c < g.discovery.candidateCount; ++c) {
-    const DiscoveryCandidate& cand = g.discovery.candidates[c];
-    if (!cand.done && (cand.triedMask & g.discovery.slotMask) != g.discovery.slotMask) {
+  bool allTried = g->discovery.candidateCount > 0;
+  for (uint8_t c = 0; c < g->discovery.candidateCount; ++c) {
+    const DiscoveryCandidate& cand = g->discovery.candidates[c];
+    if (!cand.done && (cand.triedMask & g->discovery.slotMask) != g->discovery.slotMask) {
       allTried = false;
       break;
     }
   }
-  if (g.discovery.slotMask == 0 ||
-      (!g.discovery.collecting && allTried && g.discovery.candidateCount > 0) ||
-      elapsedAtLeast(now, g.discovery.startMs, g.discovery.deadlineMs - g.discovery.startMs)) {
+  if (g->discovery.slotMask == 0 ||
+      (!g->discovery.collecting && allTried && g->discovery.candidateCount > 0) ||
+      elapsedAtLeast(now, g->discovery.startMs, g->discovery.deadlineMs - g->discovery.startMs)) {
     // wait until no slot still probing unless deadline
     bool probing = false;
     for (uint8_t i = 0; i < kMaxFans; ++i) {
-      if (g.fans[i].s.probingCandidate >= 0) probing = true;
+      if (g->fans[i].s.probingCandidate >= 0) probing = true;
     }
-    if (!probing || elapsedAtLeast(now, g.discovery.startMs, g.discovery.deadlineMs - g.discovery.startMs)) {
+    if (!probing || elapsedAtLeast(now, g->discovery.startMs, g->discovery.deadlineMs - g->discovery.startMs)) {
       finishDiscovery();
     }
   }
@@ -864,22 +891,22 @@ static void eventConnectDone() {
 }
 
 static void advanceConnect() {
-  if (g.connectPhase == ConnectPhase::FAST_CONNECT) {
+  if (g->connectPhase == ConnectPhase::FAST_CONNECT) {
     const uint32_t now = millis();
     for (uint8_t i = 0; i < kMaxFans; ++i) {
-      if (!(g.usedMask & bitOf(i))) continue;
-      MiioSession& s = g.fans[i].s;
+      if (!(g->usedMask & bitOf(i))) continue;
+      MiioSession& s = g->fans[i].s;
       if (s.state == SessionState::READY && s.modelType == FanModelType::UNKNOWN &&
-          s.reqKind == ReqKind::NONE && !(g.infoSentMask & bitOf(i))) {
-        if (sendInfo(i)) g.infoSentMask = static_cast<FanMask>(g.infoSentMask | bitOf(i));
+          s.reqKind == ReqKind::NONE && !(g->infoSentMask & bitOf(i))) {
+        if (sendInfo(i)) g->infoSentMask = static_cast<FanMask>(g->infoSentMask | bitOf(i));
       }
     }
-    bool done = elapsedAtLeast(now, g.connectDeadlineMs - kFastConnectMs, kFastConnectMs);
+    bool done = elapsedAtLeast(now, g->connectDeadlineMs - kFastConnectMs, kFastConnectMs);
     if (!done) {
       done = true;
       for (uint8_t i = 0; i < kMaxFans; ++i) {
-        if (!(g.usedMask & bitOf(i))) continue;
-        const MiioSession& s = g.fans[i].s;
+        if (!(g->usedMask & bitOf(i))) continue;
+        const MiioSession& s = g->fans[i].s;
         const bool ok = (s.state == SessionState::READY && s.modelType != FanModelType::UNKNOWN);
         const bool err = (s.state == SessionState::ERROR);
         if (!ok && !err) {
@@ -891,49 +918,49 @@ static void advanceConnect() {
     if (done) {
       FanMask mask = 0;
       for (uint8_t i = 0; i < kMaxFans; ++i) {
-        if (!(g.usedMask & bitOf(i))) continue;
-        const MiioSession& s = g.fans[i].s;
+        if (!(g->usedMask & bitOf(i))) continue;
+        const MiioSession& s = g->fans[i].s;
         if (s.state == SessionState::ERROR &&
             (s.lastError == MiioErr::TIMEOUT || s.lastError == MiioErr::WRONG_DEVICE)) {
           mask = static_cast<FanMask>(mask | bitOf(i));
         }
       }
       if (mask == 0) {
-        g.connectPhase = ConnectPhase::DONE;
+        g->connectPhase = ConnectPhase::DONE;
         eventConnectDone();
       } else {
-        g.connectPhase = ConnectPhase::DISCOVERY;
-        startDiscover(mask, g.connectDiscoveryMs);
+        g->connectPhase = ConnectPhase::DISCOVERY;
+        startDiscover(mask, g->connectDiscoveryMs);
       }
     }
-  } else if (g.connectPhase == ConnectPhase::DISCOVERY) {
-    if (!g.discovery.active) {
-      g.connectPhase = ConnectPhase::DONE;
+  } else if (g->connectPhase == ConnectPhase::DISCOVERY) {
+    if (!g->discovery.active) {
+      g->connectPhase = ConnectPhase::DONE;
       eventConnectDone();
     }
   }
 }
 
 static void dispatchEvents() {
-  const uint8_t n = g.eventCount;
-  g.eventCount = 0;
-  if (!g.onEvent) return;
+  const uint8_t n = g->eventCount;
+  g->eventCount = 0;
+  if (!g->onEvent) return;
   for (uint8_t i = 0; i < n; ++i) {
-    g.onEvent(g.eventQueue[i]);
+    g->onEvent(g->eventQueue[i]);
   }
 }
 
 static void resetSlotIdentity(uint8_t i) {
-  FanSlot& f = g.fans[i];
+  FanSlot& f = g->fans[i];
   f = FanSlot{};
   f.s.probingCandidate = -1;
 }
 
 static CmdResult queueSingle(uint8_t i, CmdKind kind, uint8_t value) {
   warnWrongTask("set");
-  if (i >= kMaxFans || !(g.usedMask & bitOf(i)) || !bound()) return CmdResult::REJECTED;
-  if (connectingNow() || g.discovery.active) return CmdResult::REJECTED;
-  MiioSession& s = g.fans[i].s;
+  if (i >= kMaxFans || !(g->usedMask & bitOf(i)) || !bound()) return CmdResult::REJECTED;
+  if (connectingNow() || g->discovery.active) return CmdResult::REJECTED;
+  MiioSession& s = g->fans[i].s;
   if (s.probingCandidate >= 0) return CmdResult::REJECTED;
   if (s.reqCmd == kind) return CmdResult::REJECTED;
   if (s.deferred[idx(kind)].kind != CmdKind::NONE && s.deferred[idx(kind)].isGroup) {
@@ -953,7 +980,7 @@ static CmdAccept queueGroup(GroupSlot& gs, CmdKind kind, uint8_t value, Scope sc
   acc.result = CmdResult::REJECTED;
   acc.seq = 0;
   if (!bound()) return acc;
-  if (connectingNow() || g.discovery.active) return acc;
+  if (connectingNow() || g->discovery.active) return acc;
   if (gs.hasNext) {
     gs.nextValue = value;
     gs.nextScope = scope;
@@ -969,12 +996,12 @@ static CmdAccept queueGroup(GroupSlot& gs, CmdKind kind, uint8_t value, Scope sc
     for (uint8_t i = 0; i < kMaxFans; ++i) {
       if (!(mask & bitOf(i))) continue;
       if (already & bitOf(i)) {
-        if (g.fans[i].s.deferred[idx(kind)].kind == kind) {
-          g.fans[i].s.deferred[idx(kind)].value = value;
+        if (g->fans[i].s.deferred[idx(kind)].kind == kind) {
+          g->fans[i].s.deferred[idx(kind)].value = value;
         }
         continue;
       }
-      MiioSession& s = g.fans[i].s;
+      MiioSession& s = g->fans[i].s;
       if (s.reqCmd == kind) {
         gs.failMask = static_cast<FanMask>(gs.failMask | bitOf(i));
         continue;
@@ -1003,7 +1030,7 @@ static CmdAccept queueGroup(GroupSlot& gs, CmdKind kind, uint8_t value, Scope sc
 }
 
 static void fillPublicInfo(uint8_t i, SmartMiFanInfo& out) {
-  const FanSlot& f = g.fans[i];
+  const FanSlot& f = g->fans[i];
   out.ip = f.s.ip;
   out.did = MiioCodec::didFromDeviceId(f.s.deviceId);
   memcpy(out.model, f.model, sizeof(out.model));
@@ -1025,29 +1052,33 @@ namespace SmartMiFan {
 using namespace SmartMiFanInternal;
 
 bool begin(WiFiUDP& udp) {
-  g.transport.udp = &udp;
-  g.handshakeTtlMs = SMARTMIFAN_HANDSHAKE_TTL_S * 1000UL;
-  g.transport.nextMsgId = 1;
-  g.nextGroupSeq = 1;
+  if (!ensureManager()) return false;
+  g->transport.udp = &udp;
+  g->handshakeTtlMs = SMARTMIFAN_HANDSHAKE_TTL_S * 1000UL;
+  g->transport.nextMsgId = 1;
+  g->nextGroupSeq = 1;
   return transportBegin();
 }
 
 void end() {
+  if (!managerAlive()) return;
   warnWrongTask("end");
   cancel();
   clear();
   transportEnd();
-  g.transport.udp = nullptr;
+  g->transport.udp = nullptr;
+  destroyManager();
 }
 
 void update() {
-  if (g.inUpdate) {
+  if (!managerAlive()) return;
+  if (g->inUpdate) {
     FAN_LOGE_F("reentrant update()");
     return;
   }
-  g.inUpdate = true;
+  g->inUpdate = true;
 #if defined(ARDUINO_ARCH_ESP32)
-  if (!g.updateTask) g.updateTask = xTaskGetCurrentTaskHandle();
+  if (!g->updateTask) g->updateTask = xTaskGetCurrentTaskHandle();
 #endif
   pollTransport();
   handleTimeouts(millis());
@@ -1056,22 +1087,22 @@ void update() {
   advanceDiscovery();
   advanceConnect();
   dispatchEvents();
-  g.inUpdate = false;
+  g->inUpdate = false;
 }
 
 void setHandshakeTtl(uint32_t seconds) {
   warnWrongTask("setHandshakeTtl");
-  g.handshakeTtlMs = seconds * 1000UL;
+  g->handshakeTtlMs = seconds * 1000UL;
 }
 
 uint32_t handshakeTtl() {
-  return g.handshakeTtlMs / 1000UL;
+  return g->handshakeTtlMs / 1000UL;
 }
 
 void clear() {
   warnWrongTask("clear");
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (g.usedMask & bitOf(i)) remove(i);
+    if (g->usedMask & bitOf(i)) remove(i);
   }
 }
 
@@ -1086,7 +1117,7 @@ bool add(uint8_t index, const char* ipStr, const char* tokenHex, const char* mod
   } else {
     ip = IPAddress(0, 0, 0, 0);
   }
-  FanSlot& f = g.fans[index];
+  FanSlot& f = g->fans[index];
   if (f.s.state != SessionState::EMPTY && tokenEqHex(f.token, tokenHex)) {
     if (ip != IPAddress(0, 0, 0, 0) && ipOwnedByOther(index, ip)) return false;
     if (f.s.ip != ip) {
@@ -1117,38 +1148,38 @@ bool add(uint8_t index, const char* ipStr, const char* tokenHex, const char* mod
   if (model && model[0]) copyInfoStrings(index, model, nullptr, nullptr);
   f.s.userEnabled = true;
   setState(index, SessionState::UNKNOWN, MiioErr::OK);
-  g.usedMask = static_cast<FanMask>(g.usedMask | bitOf(index));
+  g->usedMask = static_cast<FanMask>(g->usedMask | bitOf(index));
   return true;
 }
 
 bool remove(uint8_t index) {
   warnWrongTask("remove");
-  if (index >= kMaxFans || !(g.usedMask & bitOf(index))) return false;
-  MiioSession& s = g.fans[index].s;
+  if (index >= kMaxFans || !(g->usedMask & bitOf(index))) return false;
+  MiioSession& s = g->fans[index].s;
   if (s.reqCmd != CmdKind::NONE) finishCommand(index, s.reqCmd, false);
   for (uint8_t k = 0; k < 3; ++k) {
     if (s.deferred[k].kind != CmdKind::NONE) finishCommand(index, s.deferred[k].kind, false);
   }
   clearRequest(s);
-  g.discovery.slotMask = static_cast<FanMask>(g.discovery.slotMask & ~bitOf(index));
+  g->discovery.slotMask = static_cast<FanMask>(g->discovery.slotMask & ~bitOf(index));
   if (s.probingCandidate >= 0) probeFailed(index);
   setState(index, SessionState::EMPTY, MiioErr::OK);
   memset(s.deviceId, 0, 4);
   s.softActive = false;
   s.userEnabled = false;
-  g.usedMask = static_cast<FanMask>(g.usedMask & ~bitOf(index));
+  g->usedMask = static_cast<FanMask>(g->usedMask & ~bitOf(index));
   resetSlotIdentity(index);
   return true;
 }
 
 FanMask used() {
-  return g.usedMask;
+  return g->usedMask;
 }
 
 bool info(uint8_t index, SmartMiFanInfo& out) {
   if (index >= kMaxFans) return false;
   enterInfo();
-  if (g.fans[index].s.state == SessionState::EMPTY) {
+  if (g->fans[index].s.state == SessionState::EMPTY) {
     exitInfo();
     return false;
   }
@@ -1161,8 +1192,8 @@ int indexByToken(const char* tokenHex) {
   if (!tokenHex) return -1;
   enterInfo();
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    if (tokenEqHex(g.fans[i].token, tokenHex)) {
+    if (!(g->usedMask & bitOf(i))) continue;
+    if (tokenEqHex(g->fans[i].token, tokenHex)) {
       exitInfo();
       return static_cast<int>(i);
     }
@@ -1173,16 +1204,16 @@ int indexByToken(const char* tokenHex) {
 
 bool connect(uint32_t discoveryMs) {
   warnWrongTask("connect");
-  if (connectingNow() || g.discovery.active) return false;
+  if (connectingNow() || g->discovery.active) return false;
   if (anyCommandPending()) return false;
   if (!bound()) return false;
-  g.connectPhase = ConnectPhase::FAST_CONNECT;
-  g.connectDeadlineMs = millis() + kFastConnectMs;
-  g.connectDiscoveryMs = discoveryMs ? discoveryMs : 3000;
-  g.infoSentMask = 0;
+  g->connectPhase = ConnectPhase::FAST_CONNECT;
+  g->connectDeadlineMs = millis() + kFastConnectMs;
+  g->connectDiscoveryMs = discoveryMs ? discoveryMs : 3000;
+  g->infoSentMask = 0;
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    MiioSession& s = g.fans[i].s;
+    if (!(g->usedMask & bitOf(i))) continue;
+    MiioSession& s = g->fans[i].s;
     if (s.ip == IPAddress(0, 0, 0, 0)) {
       setState(i, SessionState::ERROR, MiioErr::TIMEOUT);
     } else {
@@ -1200,14 +1231,14 @@ bool discover(FanMask slots, uint32_t durationMs) {
 
 void cancel() {
   warnWrongTask("cancel");
-  if (g.discovery.active) abortDiscovery(false);
-  g.connectPhase = ConnectPhase::IDLE;
-  GroupSlot* groups[3] = {&g.power, &g.speed, &g.handshakeGroup};
+  if (g->discovery.active) abortDiscovery(false);
+  g->connectPhase = ConnectPhase::IDLE;
+  GroupSlot* groups[3] = {&g->power, &g->speed, &g->handshakeGroup};
   for (uint8_t n = 0; n < 3; ++n) {
     GroupSlot& gs = *groups[n];
     if (gs.active) {
       for (uint8_t i = 0; i < kMaxFans; ++i) {
-        if (gs.pendingMask & bitOf(i)) clearDeferred(g.fans[i].s, gs.kind);
+        if (gs.pendingMask & bitOf(i)) clearDeferred(g->fans[i].s, gs.kind);
       }
       EventInfo ev = baseEvent(EventType::GROUP_DONE);
       ev.kind = gs.kind;
@@ -1233,8 +1264,8 @@ void cancel() {
     gs.pendingMask = 0;
   }
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    MiioSession& s = g.fans[i].s;
+    if (!(g->usedMask & bitOf(i))) continue;
+    MiioSession& s = g->fans[i].s;
     if (s.reqCmd != CmdKind::NONE) finishCommand(i, s.reqCmd, false);
     for (uint8_t k = 0; k < 3; ++k) {
       if (s.deferred[k].kind != CmdKind::NONE) finishCommand(i, s.deferred[k].kind, false);
@@ -1252,27 +1283,27 @@ bool connecting() {
 }
 
 bool discovering() {
-  return g.discovery.active;
+  return g->discovery.active;
 }
 
 void setEnabled(uint8_t index, bool enabled) {
   warnWrongTask("setEnabled");
-  if (index >= kMaxFans || !(g.usedMask & bitOf(index))) return;
-  g.fans[index].s.userEnabled = enabled;
+  if (index >= kMaxFans || !(g->usedMask & bitOf(index))) return;
+  g->fans[index].s.userEnabled = enabled;
 }
 
 void setSoftActive(uint8_t index, bool soft) {
   warnWrongTask("setSoftActive");
-  if (index >= kMaxFans || !(g.usedMask & bitOf(index))) return;
-  g.fans[index].s.softActive = soft;
+  if (index >= kMaxFans || !(g->usedMask & bitOf(index))) return;
+  g->fans[index].s.softActive = soft;
 }
 
 FanParticipationState participation(uint8_t index) {
-  if (index >= kMaxFans || !(g.usedMask & bitOf(index))) {
+  if (index >= kMaxFans || !(g->usedMask & bitOf(index))) {
     return FanParticipationState::INACTIVE;
   }
   enterInfo();
-  const FanParticipationState p = deriveParticipation(g.fans[index].s);
+  const FanParticipationState p = deriveParticipation(g->fans[index].s);
   exitInfo();
   return p;
 }
@@ -1281,8 +1312,8 @@ FanMask participating() {
   FanMask mask = 0;
   enterInfo();
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
-    if (deriveParticipation(g.fans[i].s) == FanParticipationState::ACTIVE) {
+    if (!(g->usedMask & bitOf(i))) continue;
+    if (deriveParticipation(g->fans[i].s) == FanParticipationState::ACTIVE) {
       mask = static_cast<FanMask>(mask | bitOf(i));
     }
   }
@@ -1305,19 +1336,19 @@ CmdResult handshake(uint8_t index) {
 }
 
 CmdAccept setPowerAll(bool on, Scope scope) {
-  return queueGroup(g.power, CmdKind::POWER, on ? 1 : 0, scope,
-                    SMARTMIFAN_POWER_COOLDOWN_MS, g.lastPowerCmdMs);
+  return queueGroup(g->power, CmdKind::POWER, on ? 1 : 0, scope,
+                    SMARTMIFAN_POWER_COOLDOWN_MS, g->lastPowerCmdMs);
 }
 
 CmdAccept setSpeedAll(uint8_t pct, Scope scope) {
   if (pct < 1) pct = 1;
   if (pct > 100) pct = 100;
-  return queueGroup(g.speed, CmdKind::SPEED, pct, scope,
-                    SMARTMIFAN_SPEED_COOLDOWN_MS, g.lastSpeedCmdMs);
+  return queueGroup(g->speed, CmdKind::SPEED, pct, scope,
+                    SMARTMIFAN_SPEED_COOLDOWN_MS, g->lastSpeedCmdMs);
 }
 
 CmdAccept handshakeAll(Scope scope) {
-  return queueGroup(g.handshakeGroup, CmdKind::HANDSHAKE, 0, scope, 0, 0);
+  return queueGroup(g->handshakeGroup, CmdKind::HANDSHAKE, 0, scope, 0, 0);
 }
 
 bool commandPending() {
@@ -1332,22 +1363,22 @@ void prepareForSleep(bool closeSocket) {
   warnWrongTask("prepareForSleep");
   cancel();
   for (uint8_t i = 0; i < kMaxFans; ++i) {
-    if (!(g.usedMask & bitOf(i))) continue;
+    if (!(g->usedMask & bitOf(i))) continue;
     setState(i, SessionState::UNKNOWN, MiioErr::OK);
-    clearRequest(g.fans[i].s);
-    clearAllDeferred(g.fans[i].s);
+    clearRequest(g->fans[i].s);
+    clearAllDeferred(g->fans[i].s);
   }
   if (closeSocket) transportEnd();
 }
 
 void wake() {
   warnWrongTask("wake");
-  if (!g.transport.bound) transportBegin();
+  if (!g->transport.bound) transportBegin();
 }
 
 void setEventCallback(EventCallback cb) {
   warnWrongTask("setEventCallback");
-  g.onEvent = cb;
+  g->onEvent = cb;
 }
 
 }  // namespace SmartMiFan
