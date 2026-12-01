@@ -1,4 +1,4 @@
-# Public API (2.0)
+# Public API (3.0)
 
 Namespace `SmartMiFan`. Include `SmartMiFanAsync.h`.
 

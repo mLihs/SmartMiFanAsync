@@ -1,6 +1,6 @@
 # SmartMiFanAsync Documentation Index
 
-**Version**: 2.0.1
+**Version**: 3.0.0
 **Platform**: ESP32 (Arduino Core)
 **Last Updated**: 2026-10-31
 

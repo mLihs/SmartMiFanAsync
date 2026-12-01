@@ -1,4 +1,4 @@
-# State machines (2.0)
+# State machines (3.0)
 
 ## Session
 

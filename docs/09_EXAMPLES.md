@@ -1,4 +1,4 @@
-# Examples (2.0)
+# Examples (3.0)
 
 All sketches call `SmartMiFan::begin`, `update()` every `loop()`, and use events instead of `is*Complete` polling.
 

@@ -1,6 +1,6 @@
 # SmartMiFanAsync - Externe Abhängigkeiten
 
-**Version**: 2.0.0  
+**Version**: 3.0.0  
 **Zielplattform**: ESP32 (Arduino Core)  
 **Letzte Aktualisierung**: 2026-01-16
 
@@ -13,6 +13,10 @@ Diese Dokumentation listet alle externen Bibliotheken auf, die von SmartMiFanAsy
 ---
 
 ## Externe Libraries
+
+### FanCommon (erforderlich, ab SmartMiFanAsync 3.0.0)
+
+`FanCommon` 1.0.0. Gemeinsame Typen (`FanMask`, `CmdResult`, `EventInfo`, …) und die statische Work-Arena. `begin()` belegt die Arena, `end()` gibt sie frei. `EventInfo.error` ist `FanErr`.
 
 ### ESP32 Arduino Core (erforderlich)
 

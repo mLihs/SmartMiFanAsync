@@ -1,8 +1,8 @@
 # SmartMiFanAsync
 
-Current version: **2.0.1**
+Current version: **3.0.0** (requires FanCommon 1.0.0)
 
-Non-blocking Xiaomi / Smartmi fan control over miIO. One UDP socket, one session per slot, application-chosen indices.
+Non-blocking Xiaomi / Smartmi fan control over miIO. One UDP socket, one session per slot, application-chosen indices. Shared types (`FanMask`, `EventInfo`, …) and the static work arena come from FanCommon: `begin()` claims the arena, `end()` releases it. `EventInfo.error` is `FanErr`. `SmartMiFanInfo.lastError` is still `MiioErr`.
 
 ```cpp
 SmartMiFan::begin(udp);
