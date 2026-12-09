@@ -23,3 +23,7 @@ SmartMiFan::update();
 - Xiaomi Smart Desktop Air Circulation Fan (`xiaomi.fan.p70`)
 
 Full model table and speed parameters: `docs/01_PROJECT_OVERVIEW.md`. API: `docs/06_APIS.md`.
+
+## License
+
+MIT License – see [LICENSE](LICENSE).
